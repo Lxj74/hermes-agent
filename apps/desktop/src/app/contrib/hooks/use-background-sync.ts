@@ -45,7 +45,8 @@ import {
   $profileScope,
   ALL_PROFILES,
   normalizeProfileKey,
-  refreshActiveProfile
+  refreshActiveProfile,
+  refreshProfiles
 } from '@/store/profile'
 import { refreshProjects, refreshProjectTree } from '@/store/projects'
 import {
@@ -1300,6 +1301,11 @@ function visiblePoll(intervalMs: number, tick: () => void): () => void {
     tick()
   }
 
+  const runOnWake = () => {
+    lastRunAt = Date.now()
+    tick()
+  }
+
   let intervalId = window.setInterval(runOnInterval, batteryPollInterval(intervalMs, $onBattery.get()))
 
   const unsubscribeBattery = $onBattery.listen(onBattery => {
@@ -1309,9 +1315,11 @@ function visiblePoll(intervalMs: number, tick: () => void): () => void {
 
   document.addEventListener('visibilitychange', runOnReturn)
   window.addEventListener('focus', runOnReturn)
+  const unsubscribePower = window.hermesDesktop?.onPowerResume?.(runOnWake)
 
   return () => {
     unsubscribeBattery()
+    unsubscribePower?.()
     window.clearInterval(intervalId)
     document.removeEventListener('visibilitychange', runOnReturn)
     window.removeEventListener('focus', runOnReturn)
@@ -1490,6 +1498,29 @@ export function useBackgroundSync({
     void syncAllProfileAvatarsFromGateway({ connectionId: activeConnectionId, profile: activeGatewayProfile })
     void refreshSessions()
 
+    let lastProfileFocusAt = Date.now()
+    const onReturn = () => {
+      if (document.visibilityState === 'hidden' || Date.now() - lastProfileFocusAt < 5_000) {
+        return
+      }
+
+      lastProfileFocusAt = Date.now()
+      void refreshProfiles().catch(() => undefined)
+    }
+
+    const onWake = () => {
+      lastProfileFocusAt = Date.now()
+      void refreshCurrentModel()
+      void refreshActiveProfile()
+      void refreshSessions()
+      void refreshProjects()
+      void refreshProjectTree()
+    }
+
+    window.addEventListener('focus', onReturn)
+    document.addEventListener('visibilitychange', onReturn)
+    const unsubscribePower = window.hermesDesktop?.onPowerResume?.(onWake)
+
     // A RELATIVE workspace cwd (config `terminal.cwd: .`) renders as "." in the
     // file tree header — resolve it to the backend's absolute path once.
     // Session runtime info still overrides later, and never while a session is
@@ -1504,6 +1535,12 @@ export function useBackgroundSync({
           }
         })
         .catch(() => undefined)
+    }
+
+    return () => {
+      window.removeEventListener('focus', onReturn)
+      document.removeEventListener('visibilitychange', onReturn)
+      unsubscribePower?.()
     }
   }, [activeConnectionId, activeGatewayProfile, gatewayState, refreshCurrentModel, refreshSessions, requestGateway])
 
@@ -1556,25 +1593,8 @@ export function useBackgroundSync({
 
     let lastRefreshAt = 0
 
-    const refreshOnReturn = (event?: Event) => {
-      // Each leg gates on its own signal: a window that is visible but never
-      // focused (another app in front, a secondary space, read without
-      // clicking) drops the visibility leg under a combined focused gate, and
-      // the focus leg it would wait for never arrives — the return refresh is
-      // lost for a window the user is reading.
-      const viewed = event?.type === 'visibilitychange' ? document.visibilityState === 'visible' : document.hasFocus()
-
-      if (!viewed) {
-        return
-      }
-
-      const now = Date.now()
-
-      if (now - lastRefreshAt < TRANSCRIPT_RETURN_REFRESH_MIN_GAP_MS) {
-        return
-      }
-
-      lastRefreshAt = now
+    const runTranscriptRefresh = () => {
+      lastRefreshAt = Date.now()
 
       // The main pane resolves only with a selected session; a workspace whose
       // pane shows just bot tiles has none, and the tile reconcile below still
@@ -1595,12 +1615,35 @@ export function useBackgroundSync({
       })
     }
 
+    const refreshOnReturn = (event?: Event) => {
+      // Each leg gates on its own signal: a window that is visible but never
+      // focused (another app in front, a secondary space, read without
+      // clicking) drops the visibility leg under a combined focused gate, and
+      // the focus leg it would wait for never arrives — the return refresh is
+      // lost for a window the user is reading.
+      const viewed = event?.type === 'visibilitychange' ? document.visibilityState === 'visible' : document.hasFocus()
+
+      if (!viewed) {
+        return
+      }
+
+      const now = Date.now()
+
+      if (now - lastRefreshAt < TRANSCRIPT_RETURN_REFRESH_MIN_GAP_MS) {
+        return
+      }
+
+      runTranscriptRefresh()
+    }
+
     document.addEventListener('visibilitychange', refreshOnReturn)
     window.addEventListener('focus', refreshOnReturn)
+    const unsubscribePower = window.hermesDesktop?.onPowerResume?.(runTranscriptRefresh)
 
     return () => {
       document.removeEventListener('visibilitychange', refreshOnReturn)
       window.removeEventListener('focus', refreshOnReturn)
+      unsubscribePower?.()
     }
   }, [
     activeIsMessaging,
