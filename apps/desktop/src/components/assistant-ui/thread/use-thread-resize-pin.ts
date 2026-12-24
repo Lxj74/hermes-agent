@@ -177,7 +177,10 @@ function isEditing(scroller: Element): boolean {
  * where the browser scrolls the scroller last clicked), or Enter/Space with
  * focus inside the timeline.
  */
-export function readerScrollKey(event: Pick<KeyboardEvent, 'key' | 'target'>, scroller: Element): ReaderDirection | null {
+export function readerScrollKey(
+  event: Pick<KeyboardEvent, 'key' | 'target'>,
+  scroller: Element
+): ReaderDirection | null {
   const target = event.target as HTMLElement | null
 
   if (!target || target.isContentEditable || target.closest?.('input, textarea, select')) {
@@ -322,11 +325,42 @@ export function useThreadResizePin({
   stick
 }: UseThreadResizePinOptions) {
   const foldReader = useRef<() => HTMLElement | null>(() => null)
+  // Keep an active press across effect restarts on the same visible scroller so
+  // mid-drag state flips (e.g. isHistorical) do not drop the release notification.
+  const pressRef = useRef<{ el: HTMLElement | null; startTop: number | null; wasFollowing: boolean }>({
+    el: null,
+    startTop: null,
+    wasFollowing: false
+  })
   const { contentRef, scrollRef, scrollToBottom, state: stickState } = stick
+  useEffect(
+    () => () => {
+      const heldEl = pressRef.current.el
+
+      if (heldEl) {
+        pressRef.current.el = null
+        pressRef.current.startTop = null
+        pressRef.current.wasFollowing = false
+        activeScrollPresses.delete(heldEl)
+        notifyScrollPressEnd(heldEl)
+      }
+    },
+    []
+  )
   // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- DOM-event cache (scroll/ResizeObserver callbacks), not an atom mirror
   useEffect(() => {
     const el = scrollRef.current
     const content = contentRef.current
+    const stored = pressRef.current
+
+    if (stored.el && (!el || !content || !paneVisible || stored.el !== el)) {
+      const prevEl = stored.el
+      stored.el = null
+      stored.startTop = null
+      stored.wasFollowing = false
+      activeScrollPresses.delete(prevEl)
+      notifyScrollPressEnd(prevEl)
+    }
 
     if (!el || !content || !paneVisible) {
       return
@@ -425,22 +459,45 @@ export function useThreadResizePin({
     // armed, so a stationary click leaves no intent behind. A press on text that
     // drags past the slop (a selection drag) moves the view the way it goes.
     let pressedAt: { x: number; y: number } | null = null
-    let activePress = false
+    let activePress = stored.el === el
+    const clearPress = () => {
+      activePress = false
+
+      if (stored.el === el) {
+        stored.el = null
+        stored.startTop = null
+        stored.wasFollowing = false
+      }
+
+      activeScrollPresses.delete(el)
+    }
+    const beginPress = (event: { clientX: number; clientY: number }) => {
+      stored.wasFollowing = following()
+      stored.startTop = el.scrollTop
+      stored.el = el
+      pressedAt = { x: event.clientX, y: event.clientY }
+      activePress = true
+      activeScrollPresses.add(el)
+    }
     const onPointerIntent = (event: PointerEvent) => {
+      if (event.pointerType === 'mouse' && event.button !== 0) {
+        return
+      }
+
       const target = event.target as HTMLElement | null
       const nextPress = target === el || Boolean(target?.closest?.(TIMELINE_RAIL))
 
       if (activePress && !nextPress) {
-        activePress = false
-        activeScrollPresses.delete(el)
+        clearPress()
         notifyScrollPressEnd(el)
       }
 
-      pressedAt = { x: event.clientX, y: event.clientY }
-      activePress = nextPress
-
-      if (activePress) {
-        activeScrollPresses.add(el)
+      if (nextPress) {
+        if (!activePress) {
+          beginPress(event)
+        }
+      } else {
+        pressedAt = { x: event.clientX, y: event.clientY }
       }
     }
     // Compositor-driven native scrollbars in Chromium can emit mousedown without pointerdown.
@@ -452,9 +509,7 @@ export function useThreadResizePin({
       const target = event.target as HTMLElement | null
 
       if (target === el || Boolean(target?.closest?.(TIMELINE_RAIL))) {
-        pressedAt = { x: event.clientX, y: event.clientY }
-        activePress = true
-        activeScrollPresses.add(el)
+        beginPress(event)
       }
     }
     const onPressEnd = () => {
@@ -464,8 +519,8 @@ export function useThreadResizePin({
         return
       }
 
-      activePress = false
-      activeScrollPresses.delete(el)
+      const { startTop, wasFollowing } = stored
+      clearPress()
 
       if (loadSettledRef.current && !isHistorical && !isEditing(el)) {
         const metrics = resizeMetrics()
@@ -475,7 +530,13 @@ export function useThreadResizePin({
           hold.set(false)
           void scrollToBottom('instant')
         } else if (!atEnd && !hold.active) {
-          hold.set(true)
+          // A stationary click/hold while content streamed in did not scroll away:
+          // reconcile back to the bottom instead of latching reader hold.
+          if (wasFollowing && startTop !== null && el.scrollTop === startTop) {
+            scheduleReconcile()
+          } else {
+            hold.set(true)
+          }
         }
       }
 
@@ -496,7 +557,10 @@ export function useThreadResizePin({
         return
       }
 
-      if (!activePress && Math.abs(event.clientX - pressedAt.x) + Math.abs(event.clientY - pressedAt.y) > DRAG_SLOP_PX) {
+      if (
+        !activePress &&
+        Math.abs(event.clientX - pressedAt.x) + Math.abs(event.clientY - pressedAt.y) > DRAG_SLOP_PX
+      ) {
         markReaderInput(el, event.clientY < pressedAt.y ? 'up' : 'down')
       }
     }
@@ -594,7 +658,8 @@ export function useThreadResizePin({
     }
     const stationaryReader = (top: number, metrics: ThreadScrollRestoreResizeMetrics) =>
       hold.active &&
-      (top === lastTop || (top < lastTop && Math.abs(metrics.scrollHeight - metrics.clientHeight - top) <= threadScrollEndTolerance())) &&
+      (top === lastTop ||
+        (top < lastTop && Math.abs(metrics.scrollHeight - metrics.clientHeight - top) <= threadScrollEndTolerance())) &&
       !pendingInput() &&
       !activePress &&
       !isEditing(el) &&
@@ -744,7 +809,11 @@ export function useThreadResizePin({
       // Layout can replace the visible reply without a scroll. Capture before
       // switch cleanup (which may already see the next transcript), but not
       // for bottom follow, composer-only resizes or our own restore writes.
-      if (resolvedTop === top && state.kind === 'offset' && shouldRefreshAnchor(state, settledLive, nextResizeMetrics)) {
+      if (
+        resolvedTop === top &&
+        state.kind === 'offset' &&
+        shouldRefreshAnchor(state, settledLive, nextResizeMetrics)
+      ) {
         state.anchor = captureReadingAnchor(el)
       }
       const previous = previousResizeMetrics
@@ -790,7 +859,6 @@ export function useThreadResizePin({
     observer.observe(el)
 
     return () => {
-      activeScrollPresses.delete(el)
       clearPendingGrow()
 
       if (reconcileFrame !== null) {
