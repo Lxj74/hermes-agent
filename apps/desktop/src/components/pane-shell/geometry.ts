@@ -260,6 +260,9 @@ function customSkinReadsWorkspaceEdges(): boolean {
   return WORKSPACE_EDGE_VAR_RE.test(document.getElementById(CUSTOM_CSS_ID)?.textContent ?? '')
 }
 
+const SIDEBAR_GLASS_GROUP_SELECTOR =
+  "[data-tree-group]:not([data-pane-host], [data-composer-owner], [data-zone-pane='sessions'])"
+
 export function publishWorkspaceGeometry(): () => void {
   const root = document.documentElement
   const anchored = supportsWorkspaceAnchor()
@@ -268,16 +271,58 @@ export function publishWorkspaceGeometry(): () => void {
   let lastLeft = NaN
   let lastRight = NaN
   let ro: ResizeObserver | null = null
-  let unsubTree: () => void = () => {}
-  let unsubZoom: () => void = () => {}
+  const groupOrigins = new WeakMap<HTMLElement, string>()
+  const trackedGroups = new Set<HTMLElement>()
 
-  const measure = () => {
-    // DEFER during a sash drag (see beginSashDrag above) — republished once on
-    // release via the onSashDragEnd hook registered below.
-    if (!publishingEdges || sashDragging()) {
+  const clearGroupOrigins = () => {
+    for (const group of trackedGroups) {
+      group.style.removeProperty('--artwork-origin-x')
+      group.style.removeProperty('--artwork-origin-y')
+      groupOrigins.delete(group)
+    }
+
+    trackedGroups.clear()
+  }
+
+  const syncSidebarGlassGroupOrigins = () => {
+    if (!root.matches("[data-hermes-glass][data-hermes-glass-scope='sidebar']")) {
+      if (trackedGroups.size > 0) {
+        clearGroupOrigins()
+      }
+
       return
     }
 
+    const groups = Array.from(document.querySelectorAll<HTMLElement>(SIDEBAR_GLASS_GROUP_SELECTOR))
+    // Batch reads before writes to avoid interleaved layout reflow across split panes.
+    const measured = groups.map(group => {
+      const rect = group.getBoundingClientRect()
+      const scale = browserUiScale(group, rect)
+
+      return { group, left: Math.round(rect.left / scale), top: Math.round(rect.top / scale) }
+    })
+
+    const current = new Set(groups)
+    for (const group of trackedGroups) {
+      if (!current.has(group)) {
+        trackedGroups.delete(group)
+      }
+    }
+
+    for (const { group, left, top } of measured) {
+      const sig = `${left},${top}`
+
+      if (groupOrigins.get(group) !== sig) {
+        groupOrigins.set(group, sig)
+        group.style.setProperty('--artwork-origin-x', `${left}px`)
+        group.style.setProperty('--artwork-origin-y', `${top}px`)
+      }
+
+      trackedGroups.add(group)
+    }
+  }
+
+  const measureEdges = () => {
     const next = document.querySelector<HTMLElement>('[data-session-anchor="workspace"]')
 
     if (next !== el) {
@@ -314,6 +359,23 @@ export function publishWorkspaceGeometry(): () => void {
     }
   }
 
+  const measure = () => {
+    // DEFER during a sash drag (see beginSashDrag above) — republished once on
+    // release via the onSashDragEnd hook registered below.
+    if (sashDragging()) {
+      return
+    }
+
+    // The Window Glass artwork origins track each glass panel's own viewport rect,
+    // so they must follow every pane layout change — including when the engine
+    // anchors the workspace edges itself and the :root vars stay unpublished.
+    syncSidebarGlassGroupOrigins()
+
+    if (publishingEdges) {
+      measureEdges()
+    }
+  }
+
   // The chat sidebar's width, as --portal-sidebar-width: the redesign's page panels (Agents,
   // Schedules, Settings) take exactly this width, so the panel edge, its divider and the stage's
   // content edge never move between destinations. Unset (the CSS default) until the user sizes the
@@ -337,9 +399,6 @@ export function publishWorkspaceGeometry(): () => void {
     }
   }
 
-  // Tree mutations move zones without resizing them (⌘\ flip) — re-measure a
-  // frame later, after the DOM committed. RO covers width changes (sash drags,
-  // side collapses); window resize covers the rest.
   const setPublishingEdges = (enabled: boolean) => {
     if (enabled === publishingEdges) {
       return
@@ -348,20 +407,12 @@ export function publishWorkspaceGeometry(): () => void {
     publishingEdges = enabled
 
     if (enabled) {
-      ro = new ResizeObserver(() => measure())
-      unsubTree = $layoutTree.listen(() => requestAnimationFrame(measure))
-      unsubZoom = onBrowserZoomSettled(measure)
-      window.addEventListener('resize', measure)
-      measure()
+      ro = ro ?? new ResizeObserver(() => measure())
+      measureEdges()
     } else {
-      window.removeEventListener('resize', measure)
       ro?.disconnect()
       ro = null
       el = null
-      unsubTree()
-      unsubTree = () => {}
-      unsubZoom()
-      unsubZoom = () => {}
       lastLeft = NaN
       lastRight = NaN
       root.style.removeProperty('--workspace-left')
@@ -373,6 +424,14 @@ export function publishWorkspaceGeometry(): () => void {
   const unsubPanes = $paneStates.subscribe(publishSidebarWidth)
   const unsubShell = $portalShell.listen(publishSidebarWidth)
   const unsubTheme = anchored ? onThemeRepaint(syncEdgePublishing) : () => {}
+  // Tree mutations move zones without resizing them (⌘\ flip) — re-measure a
+  // frame later, after the DOM committed. The edge observer covers width changes
+  // (sash drags, side collapses); window resize covers the rest.
+  const unsubTree = $layoutTree.listen(() => requestAnimationFrame(measure))
+  const unsubZoom = onBrowserZoomSettled(measure)
+  const glassObserver = new MutationObserver(() => measure())
+  glassObserver.observe(root, { attributeFilter: ['data-hermes-glass', 'data-hermes-glass-scope'], attributes: true })
+  window.addEventListener('resize', measure)
   // Drag released → publish the final geometry the deferral above skipped.
   onSashDragEnd = () =>
     requestAnimationFrame(() => {
@@ -381,13 +440,19 @@ export function publishWorkspaceGeometry(): () => void {
     })
 
   syncEdgePublishing()
+  measure()
 
   return () => {
     unsubTheme()
     unsubPanes()
     unsubShell()
+    unsubTree()
+    unsubZoom()
+    glassObserver.disconnect()
+    window.removeEventListener('resize', measure)
     onSashDragEnd = null
     setPublishingEdges(false)
+    clearGroupOrigins()
     root.style.removeProperty('--portal-sidebar-width')
   }
 }
