@@ -66,14 +66,14 @@ import { usePrependMeasurementKeys } from './use-prepend-measurement-keys'
 import { type ReaderHold, useReaderHold } from './use-reader-hold'
 import { useScrollbackRelease } from './use-scrollback-release'
 import { useStickyPromptClip } from './use-sticky-prompt-clip'
-import { estimateGroupIntrinsicHeightPx, useThreadBackfill } from './use-thread-backfill'
-import { useThreadBottomFollow } from './use-thread-bottom-follow'
 import {
-  hasInlineEditor,
-  isScrollbarThumbDragging,
-  onScrollbarThumbDragEnd,
-  useThreadResizePin
-} from './use-thread-resize-pin'
+  applyOrDeferPrependRestore,
+  estimateGroupIntrinsicHeightPx,
+  onceScrollbarThumbDragEnd,
+  useThreadBackfill
+} from './use-thread-backfill'
+import { useThreadBottomFollow } from './use-thread-bottom-follow'
+import { hasInlineEditor, isScrollbarThumbDragging, useThreadResizePin } from './use-thread-resize-pin'
 import { useTimelineReveal } from './use-timeline-reveal'
 import { useNewerPagePin, useTranscriptEdgePaging } from './use-transcript-edge-paging'
 import { useWheelScrollHoverRest } from './use-wheel-scroll-hover-rest'
@@ -1811,26 +1811,19 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       applyRestoreRef.current?.()
     }
 
-    if (el && restoreFromBottom != null && el.scrollHeight > (anchorHeightRef.current ?? 0) && el.scrollHeight >= restoreFromBottom) {
-      if (isScrollbarThumbDragging(el)) {
-        // Never yank scrollTop while the user holds the scrollbar thumb; once released,
-        // drop the stale pre-drag anchor so the viewport stays where the user let go.
-        return onScrollbarThumbDragEnd(el, () => {
-          restoreFromBottomRef.current = null
-          loadSettledRef.current = true
-        })
-      }
-
-      // Keep the landing owned: the scroll it emits must not disconnect
-      // restore before deferred Markdown above the reply finishes growing.
-      if (applyRestoreRef.current) {
-        applyRestoreRef.current()
-      } else {
-        // A reader took over. Preserve their distance through the prepend.
-        el.scrollTop = el.scrollHeight - restoreFromBottom
-      }
-      restoreFromBottomRef.current = null
-      loadSettledRef.current = true
+    if (
+      el &&
+      restoreFromBottom != null &&
+      el.scrollHeight > (anchorHeightRef.current ?? 0) &&
+      el.scrollHeight >= restoreFromBottom
+    ) {
+      return applyOrDeferPrependRestore({
+        applyRestoreRef,
+        el,
+        loadSettledRef,
+        restoreFromBottom,
+        restoreFromBottomRef
+      })
     }
     // renderBudget covers DOM pages; groups.length covers store-window expands.
   }, [applyRestoreRef, loadTargetRef, scrollRef, renderBudget, restoreCommit, structuralSignature, paneVisible])
@@ -1842,8 +1835,12 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     const el = scrollRef.current
     const restoreFromBottom = restoreFromBottomRef.current
 
-    if (!el || restoreFromBottom == null || el.scrollHeight >= restoreFromBottom || isScrollbarThumbDragging(el)) {
+    if (!el || restoreFromBottom == null || el.scrollHeight >= restoreFromBottom) {
       return
+    }
+
+    if (isScrollbarThumbDragging(el)) {
+      return onceScrollbarThumbDragEnd(el, () => setRestoreGrowTick(tick => tick + 1))
     }
 
     // Wait for the stepped backfill to top out first: while it is still
