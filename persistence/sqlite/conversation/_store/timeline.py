@@ -10,6 +10,7 @@ from session_rules.turns import (
     HOOK_WAKE_PREFIX, STEER_DISPLAY_KIND, _MERGED_SUMMARY_DELIMITER, describe_skill_invocation, flatten_message_text,
     project_compaction_message_for_display, steer_display_text, steer_marker_text, user_originated_turn_view,
 )
+from session_rules.user_provenance import EXTRA_RUNTIME_USER_PREFIXES
 from persistence.sqlite.conversation._store.compaction_display import (
     display_copy_order_sql, legacy_copy_filter, not_a_later_copy_sql,
 )
@@ -49,7 +50,9 @@ _PLAIN_UNBRACKETED_PREFIXES = (
     "you've reached the maximum",
     "your previous turn indicated",
     "you just executed tool calls",
-)
+    # The unbracketed runtime notices too (``Cronjob Response: ``): a bracketed one needs no entry,
+    # since a row opening with ``[`` already fails the plain fast path.
+) + tuple(prefix.lower().strip() for prefix in EXTRA_RUNTIME_USER_PREFIXES if not prefix.startswith("["))
 _ASCII_WS_CHARS = " \t\n\r\x0b\x0c"
 _SQL_WS = "char(9,10,11,12,13,32)"
 _SQL_LEAD = f"LTRIM(m.content, {_SQL_WS})"

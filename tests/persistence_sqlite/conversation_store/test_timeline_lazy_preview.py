@@ -152,6 +152,51 @@ def test_segment_timeline_matches_full_scan_on_mixed_synthetic_and_special_rows(
         assert collected == expected
 
 
+def test_plain_cronjob_response_never_takes_the_plain_eligible_fast_path(tmp_path):
+    """A plain user row opening with ``Cronjob Response: `` is runtime scaffolding: the SQL fast path and its
+    Python twin must both refuse it, or the empty ``_prompt_preview`` it earns leaks a blank prompt entry."""
+    from persistence.sqlite.conversation._store import timeline
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+
+    cron = "Cronjob Response: nightly-ops\n(job_id: j1)\nDeploy finished cleanly."
+    with _make_store(tmp_path) as store:
+        seed_session(store, "s-cron", "desktop")
+        seed_messages(
+            store, "s-cron",
+            {"role": "user", "content": "Real prompt before the report"},
+            {"role": "user", "content": cron},
+            {"role": "user", "content": "Real prompt after the report"},
+        )
+        holder = raw_holder(store)
+        with holder._read_ctx() as conn:
+            rows = conn.execute(
+                "SELECT id, content, display_kind, _compressed_summary, display_metadata FROM messages "
+                "WHERE session_id = 's-cron' AND role = 'user' ORDER BY id"
+            ).fetchall()
+            plain_ids = {
+                row[0] for row in conn.execute(
+                    "SELECT m.id FROM messages AS m "
+                    "WHERE m.session_id = 's-cron' AND m.role = 'user' "
+                    f"AND ({timeline._PLAIN_ELIGIBLE_SQL})"
+                )
+            }
+        cron_row = next(row for row in rows if row[1] == cron)
+        assert cron_row[2] is None and not cron_row[3] and cron_row[4] is None  # a plain row, not a marked one
+        assert cron_row[0] not in plain_ids
+        assert plain_ids == {row[0] for row in rows if row[1] != cron}
+        assert timeline._is_plain_eligible_user_row({
+            "display_kind": cron_row[2], "_compressed_summary": cron_row[3],
+            "display_metadata": cron_row[4], "content": cron_row[1],
+        }) is False
+        assert timeline._prompt_preview(holder, cron_row[1], cron_row[2], cron_row[3], cron_row[4]) == ""
+
+        page = store.messages.read_session_timeline("s-cron", limit=10)
+        assert page.total == 2
+        assert [entry.preview for entry in page.entries] == [
+            "Real prompt before the report", "Real prompt after the report"]
+
+
 def test_lineage_skips_background_completion(tmp_path):
     from tests.fixtures.storage_seed import seed_messages, seed_session
 
