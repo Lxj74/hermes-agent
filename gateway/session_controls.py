@@ -1018,13 +1018,15 @@ class AuthorityConnection:
             transcript['messages'] = await to_thread(_project_for_display, history, home=self.authority.profile_id)
         return {'session_id': ref.session_id, 'stored_session_id': ref.session_id, **transcript, **display,
                 'running': snapshot.handle.execution_state == 'running',
+                'turn_started_at': snapshot.turn_started_at,
                 'authority_epoch': snapshot.handle.authority_epoch,
                 'replay_epoch': snapshot.replay_epoch, 'last_sequence': snapshot.last_sequence,
                 'subscription_id': snapshot.subscription_id, 'revision': snapshot.handle.revision,
                 'execution_generation': snapshot.handle.execution_generation,
                 'pending': (pending := [asdict(r) for r in snapshot.pending]),
                 'queue_held': queue_held(self.authority.sessions[snapshot.handle.ref.session_id], pending),
-                'prompts': list(snapshot.prompts), 'info': info,
+                'prompts': list(snapshot.prompts),
+                'info': {**info, 'turn_started_at': snapshot.turn_started_at},  # one read: never two answers
                 'pending_connection': pending_connection(self.authority, ref.session_id),
                 # Still-waiting server→client requests: the event ring cannot say "still open".
                 'open_requests': open_requests(self.authority.sessions[snapshot.handle.ref.session_id].event_stream,
@@ -1080,11 +1082,13 @@ class AuthorityConnection:
         self.authority.authorize(self.actor, ref, 'session:read')
         sequence = params.get('last_sequence', params.get('last_seen', 0))
         epoch = params.get('replay_epoch')
-        if type(sequence) is not int or sequence < 0 or (epoch is not None and not isinstance(epoch, str)):
+        max_bytes = params.get('max_bytes')
+        if (type(sequence) is not int or sequence < 0 or (epoch is not None and not isinstance(epoch, str))
+                or (max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0))):
             raise AuthorityRefusal('invalid_params')
         from gateway.session_server_requests import open_requests
         stream = self.authority.sessions[ref.session_id].event_stream
-        replay = stream.since(epoch, sequence)
+        replay = stream.since(epoch, sequence, max_bytes=max_bytes)
         # A read by a viewer holding the session (clarify recovery), or one this connection itself
         # detached (a backgrounded tab's probe), is no reconnect: its next resume is a real open. A
         # read from a connection that never held it cannot be told from a reconnect's, and counts as one.
