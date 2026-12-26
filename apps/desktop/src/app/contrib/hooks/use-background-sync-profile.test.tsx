@@ -19,7 +19,8 @@ import {
 import { refreshArchivedSessionsSoon } from '@/store/sidebar-archive'
 import { clearWebappSession, seedWebappSession } from '@/test/webapp-session'
 
-import { SESSIONS_RETURN_MIN_GAP_MS, SESSIONS_VISIBLE_BACKSTOP_MS, useBackgroundSync } from './use-background-sync'
+import { SESSIONS_RETURN_MIN_GAP_MS, SESSIONS_VISIBLE_BACKSTOP_MS } from './background-sync-return'
+import { useBackgroundSync } from './use-background-sync'
 
 vi.mock('@/store/sidebar-archive', () => ({
   refreshArchivedSessionsSoon: vi.fn()

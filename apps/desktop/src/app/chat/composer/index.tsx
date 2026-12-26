@@ -739,9 +739,7 @@ export const ChatBar = memo(function ChatBar({
   const dropHeldEnterRef = useRef<(() => void) | undefined>(undefined)
 
   const haltRun = useCallback(() => {
-    if (sessionLoading) {
-      return
-    }
+    if (sessionLoading) { return }
 
     // Every explicit halt says so once, whether it came from the Stop button or an Escape.
     announceComposer(t.composer.stopAnnouncement)
